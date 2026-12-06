@@ -1,123 +1,298 @@
 'use strict';
-const $ = id => document.getElementById(id);
-const scene=$('scene'),land=$('land'),fall=$('fall'),ctx=fall.getContext('2d');
-const photo=new Image();
+
+const $=id=>document.getElementById(id);
+const scene=$('scene'), fall=$('fall'), ctx=fall.getContext('2d');
 const reduced=matchMedia('(prefers-reduced-motion: reduce)');
-const clamp=(x,lo,hi)=>Math.max(lo,Math.min(hi,x));
-let width=1,height=1,ww=1,wh=1,ox=0,oy=0,ratio=1,ready=false;
-let bend=0,speed=0,target=0,pointer=null,prevX=0,drag=0,travel=0,lastEmission=0;
-let frame=0,lastTime=0,clock=0,blossoms=0,leaves=0;
-const active=[],resting=[];
-let gl,program,viewport,timeLoc,bendLoc,fallback;
-function shader(type,source){
-  const item=gl.createShader(type);gl.shaderSource(item,source);gl.compileShader(item);
-  if(!gl.getShaderParameter(item,gl.COMPILE_STATUS)) throw Error('Shader compilation failed');
-  return item;
+const surface=new MeadowSurface($('land'),$('nearGrass')), tree=new CherryTree($('tree'));
+const ground=document.createElement('canvas'), groundCtx=ground.getContext('2d');
+const active=[], resting=[], brushes=[];
+let photo,width,height,ratio,ww,wh,ox,oy,shadowDensity;
+let frame=0,lastTime=0,lastPaint=-Infinity,clock=0,nextFall=4;
+let bend=0,speed=0,target=0,lag=0,lagSpeed=0,gesture=null;
+
+function resize() {
+  if(!photo) return;
+  width=scene.clientWidth; height=scene.clientHeight;
+  ratio=Math.min(devicePixelRatio||1,1.65);
+  tree.resize(width,height,ratio);
+  // Reframe the clearing with the tree on narrow screens, keeping its roots
+  // on the near side of the hedge as the available crown width changes.
+  const cover=Math.max(width/photo.width,height/photo.height,(height-tree.baseY)/(.285*photo.height));
+  ww=photo.width*cover; wh=photo.height*cover;
+  ox=(width-ww)*.5;
+  oy=clamp(tree.baseY-wh*(width<height?.715:.81),height-wh,0);
+  scene.style.backgroundSize=ww+'px '+wh+'px';
+  scene.style.backgroundPosition=ox+'px '+oy+'px';
+  for(const c of [fall,ground]) {
+    c.width=Math.round(width*ratio);
+    c.height=Math.round(height*ratio);
+  }
+  drawShadow();
+  ctx.setTransform(ratio,0,0,ratio,0,0);
+  groundCtx.setTransform(ratio,0,0,ratio,0,0);
+  for(const p of resting) drawPiece(groundCtx,p,true);
+  brushes.length=0;
+  surface.resize(photo,{width,height,ww,wh,ox,oy,ratio,baseX:tree.baseX,baseY:tree.baseY,treeScale:tree.scale});
+  surface.paint(clock,brushes,!reduced.matches);
+  tree.draw(bend,lag,clock,!reduced.matches);
+  renderPieces(0);
+  wake();
 }
-function prepareLandscape(){
-  gl=land.getContext('webgl',{alpha:false,antialias:false,powerPreference:'low-power'});
-  if(!gl){fallback=land.getContext('2d');return}
-  const vs=shader(gl.VERTEX_SHADER,'attribute vec2 p;varying vec2 uv;void main(){uv=vec2((p.x+1.)*.5,(1.-p.y)*.5);gl_Position=vec4(p,0.,1.);}');
-  const fs=shader(gl.FRAGMENT_SHADER,`precision highp float;uniform sampler2D meadow;uniform vec4 view;uniform float t,force;varying vec2 uv;
-  void main(){vec2 q=view.xy+uv*view.zw;
-  float rise=clamp((.82-q.y)/.66,0.,1.);
-  float crown=smoothstep(.24,.46,q.x)*(1.-smoothstep(.57,.82,q.y));
-  float trunk=1.-smoothstep(.04,.095,abs(q.x-(.66+(.79-q.y)*.13)));
-  float m=max(crown,trunk)*rise;
-  float tip=sin(q.x*28.+q.y*13.+t*1.5);
-  q.x-=m*(force*(.74+.21*tip)+.00046*sin(t+q.x*11.)+.00023*tip);
-  q.y-=crown*rise*(q.x-.67)*force*.52;
-  gl_FragColor=texture2D(meadow,clamp(q,0.,1.));}`);
-  program=gl.createProgram();gl.attachShader(program,vs);gl.attachShader(program,fs);gl.linkProgram(program);
-  if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw Error('Landscape program unavailable');
-  gl.useProgram(program);
-  const buffer=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buffer);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
-  const attr=gl.getAttribLocation(program,'p');gl.enableVertexAttribArray(attr);gl.vertexAttribPointer(attr,2,gl.FLOAT,false,0,0);
-  const texture=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,texture);
-  for(const key of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(gl.TEXTURE_2D,key,gl.CLAMP_TO_EDGE);
-  for(const key of [gl.TEXTURE_MIN_FILTER,gl.TEXTURE_MAG_FILTER])gl.texParameteri(gl.TEXTURE_2D,key,gl.LINEAR);
-  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGB,gl.RGB,gl.UNSIGNED_BYTE,photo);
-  viewport=gl.getUniformLocation(program,'view');timeLoc=gl.getUniformLocation(program,'t');bendLoc=gl.getUniformLocation(program,'force');
+
+// Project the tree along the afternoon light across the actual meadow surface.
+// A separate short contact shadow anchors the roots even when the crown sways.
+function drawShadow() {
+  shadowDensity=Math.round(10*tree.petalCount/(5*tree.flowers.length));
+  const canvas=$('shadow'), resolution=.65;
+  canvas.width=Math.ceil(width*resolution);canvas.height=Math.ceil(height*resolution);
+  const c=canvas.getContext('2d'),s=tree.scale*resolution;
+  const bx=tree.baseX*resolution,by=tree.baseY*resolution;
+  c.save();
+  c.filter='blur('+Math.max(1.8,s*8)+'px)';
+  c.setTransform(s,.025*s,.92*s,-.16*s,bx-s*(ROOT_X+.92*ROOT_Y),by-s*(.025*ROOT_X-.16*ROOT_Y));
+  c.drawImage(tree.body,0,0);
+  for(const g of tree.clusters) {
+    if(g.dirty) tree.paintCluster(g);
+    c.drawImage(g.bloomLayer,g.x-g.radius,g.y-g.radius);
+  }
+  c.restore();
+  c.globalCompositeOperation='source-in';
+  c.fillStyle='rgba(38,47,39,.42)';c.fillRect(0,0,canvas.width,canvas.height);
+  c.globalCompositeOperation='source-over';
+  c.translate(bx,by+s*5);c.scale(s,s*.115);
+  const contact=c.createRadialGradient(0,0,4,0,0,338);
+  contact.addColorStop(0,'rgba(28,30,17,.61)');contact.addColorStop(.44,'rgba(37,39,21,.35)');
+  contact.addColorStop(1,'rgba(40,43,22,0)');
+  c.fillStyle=contact;c.fillRect(-338,-338,676,676);
 }
-function resize(){
-  width=scene.clientWidth;height=scene.clientHeight;ratio=Math.min(devicePixelRatio||1,1.6);
-  const scale=Math.max(width/1536,height/1024);ww=1536*scale;wh=1024*scale;
-  ox=clamp(width*.58-ww*.67,width-ww,0);oy=(height-wh)*.42;
-  scene.style.backgroundPosition=ww>width?((ox/(width-ww))*100)+'% 42%':'center 42%';
-  for(const c of [land,fall]){c.width=Math.round(width*ratio);c.height=Math.round(height*ratio)}
-  ctx.setTransform(ratio,0,0,ratio,0,0);if(gl)gl.viewport(0,0,land.width,land.height);
-  if(ready)paintLandscape();
+
+function drawPiece(c,p,settled) {
+  const scale=tree.scale, size=p.size*scale;
+  c.save();
+  c.translate(tree.baseX+p.x*scale,tree.baseY+p.y*scale);
+  c.rotate(p.rotation);
+  const flutter=settled ? .42 : .18+.82*Math.abs(Math.cos(p.age*p.roll));
+  c.scale(p.aspect || 1,flutter);
+  if(p.leaf) {
+    c.fillStyle=p.color; c.beginPath(); c.moveTo(-size*.55,0);
+    c.quadraticCurveTo(-size*.1,-size*.39,size*.56,-size*.05);
+    c.quadraticCurveTo(size*.08,size*.37,-size*.55,0); c.fill();
+  } else {
+    const [cx,cy]=cherryArt.petalCenters[p.kind][p.part];
+    c.drawImage(tree.petals,p.kind*TILE,(p.light*6+1+p.part)*TILE,TILE,TILE,
+      -size*(.5+cx),-size*(.5+cy),size,size);
+  }
+  c.restore();
 }
-function paintLandscape(){
-  const force=bend*(reduced.matches?.32:1);
-  if(gl&&program){gl.uniform4f(viewport,-ox/ww,-oy/wh,width/ww,height/wh);gl.uniform1f(timeLoc,reduced.matches?0:clock);gl.uniform1f(bendLoc,force);gl.drawArrays(gl.TRIANGLE_STRIP,0,4);return}
-  if(!fallback)return;
-  fallback.setTransform(ratio,0,0,ratio,0,0);fallback.drawImage(photo,ox,oy,ww,wh);
-  if(Math.abs(force)<.00015)return;
-  // A feathered cut at the shaded left edge keeps the meadow stationary.
-  const cut=Math.floor(.30*photo.width);
-  for(let y=0;y<photo.height*.82;y+=4){
-    const rise=clamp((.82-y/photo.height)/.66,0,1),dx=force*rise*ww;
-    fallback.drawImage(photo,cut,y,photo.width-cut,4,ox+cut/photo.width*ww+dx,oy+y/photo.height*wh,(photo.width-cut)/photo.width*ww,4/photo.height*wh+.6);
+
+function drop(f,limit=1,preferred=-1) {
+  if(!f.mask) return;
+  const parts=[];
+  for(let i=0;i<5;i++) if(f.mask & (1<<i)) parts.push(i);
+  for(let n=0;n<limit && parts.length;n++) {
+    const first=n===0 ? parts.indexOf(preferred) : -1;
+    const index=first>=0 ? first : Math.floor(Math.random()*parts.length);
+    const part=parts.splice(index,1)[0];
+    const pose=tree.petalPose(f,part);
+    tree.shed(f,part);
+    const [px,py]=cherryArt.petalCenters[f.kind][part];
+    active.push({...pose,kind:f.kind,light:f.light,size:f.size,aspect:f.aspect,part,
+      vx:px*21+(Math.random()-.5)*14+speed*140,vy:Math.random()*9-6,
+      floor:10+Math.random()*Math.min(145,(height-tree.baseY)/tree.scale*.85),
+      phase:Math.random()*Math.PI*2,spin:(Math.random()-.5)*3.6,
+      roll:1+Math.random()*1.9,age:0});
   }
 }
-const visibleSites=()=>flowerSites.filter(([x,y])=>x*ww+ox>12&&x*ww+ox<width-12&&y*wh+oy>8&&y*wh+oy<height*.80);
-function release(n,anchor){
-  const sites=visibleSites();if(!sites.length)return;
-  for(let i=0;i<n&&active.length<190;i++){
-    let p=sites[Math.floor(Math.random()*sites.length)];
-    if(anchor!=null){for(let j=0;j<3;j++){const a=sites[Math.floor(Math.random()*sites.length)];if(Math.abs(a[0]-anchor)<Math.abs(p[0]-anchor))p=a}}
-    const leaf=Math.random()<.22,z=.72+Math.random()*.67;
-    active.push({x:p[0]+bend*.6,y:p[1],vx:(Math.random()-.47)*.07+speed*.08,vy:-Math.random()*.038,z,leaf,
-      floor:clamp(.80+Math.random()*.15,.67,(height*.978-oy)/wh),shade:Math.round(195+Math.random()*30),phase:Math.random()*6.28,spin:(Math.random()-.5)*7,rot:Math.random()*6,age:0,
-      color:leaf?['#b88a4e','#a87341','#9b7440'][i%3]:['#ffd6cd','#f5ded9','#efbfbf','#fff0dc'][i%4]});
+
+function dropLeaf() {
+  const [x,y]=cherryArt.sites[Math.floor(Math.random()*cherryArt.sites.length)];
+  const p=tree.project(x,y);
+  active.push({leaf:true,color:Math.random()<.5?'#a97b42':'#887743',size:13+Math.random()*7,
+    x:(p.x-tree.baseX)/tree.scale,y:(p.y-tree.baseY)/tree.scale,vx:0,vy:0,
+    floor:12+Math.random()*80,phase:Math.random()*6.28,spin:1.1,rotation:0,roll:3.3,age:0});
+}
+
+function tapFlower(f,x,y) {
+  if(!f.mask) return;
+  const local=tree.unproject(x,y);
+  const {u,v}=tree.faceCoordinates(f,local.x,local.y);
+  const part=tree.partMasks[f.kind].findIndex((mask,i)=>(f.mask & (1<<i)) && maskAt(mask,24,24,u,v));
+  tree.lastTapped=f;
+  drop(f,Math.random()<.30 ? 2 : 1,part);
+  rustle(.23);
+}
+
+function shedAcrossTree(count) {
+  count=Math.min(count,Math.max(0,750-active.length));
+  if(!count || !tree.remaining) return;
+  const attached=tree.flowers.filter(f=>f.mask);
+  for(let n=0;n<count && attached.length;n++) {
+    const i=Math.floor(Math.random()*attached.length);
+    drop(attached[i]);
+    attached[i]=attached[attached.length-1];
+    attached.pop();
   }
 }
-function drawPiece(p,settled){
-  const size=clamp(ww*.0049,3.6,7.5)*p.z;
-  ctx.save();ctx.translate(ox+p.x*ww,oy+p.y*wh);ctx.rotate(p.rot);ctx.scale(size*(settled?.76:1),size*(settled?.35:.30+.7*Math.abs(Math.cos(p.phase+p.age*3.4))));
-  ctx.fillStyle=p.color;ctx.beginPath();
-  if(p.leaf){ctx.moveTo(-1.42,0);ctx.quadraticCurveTo(-.22,-1.1,1.40,-.12);ctx.quadraticCurveTo(.03,.91,-1.42,0);ctx.fill();ctx.strokeStyle='#765833';ctx.lineWidth=.09;ctx.beginPath();ctx.moveTo(-1.53,.10);ctx.lineTo(1.2,-.10);ctx.stroke()}
-  else{const petal=ctx.createRadialGradient(0,0,.04,0,-.34,1.05);
-    petal.addColorStop(0,'#ad7871');petal.addColorStop(.47,'rgb('+p.shade+','+(p.shade-33)+','+(p.shade-42)+')');petal.addColorStop(1,p.color);ctx.fillStyle=petal;
-    for(let j=0;j<5;j++){ctx.rotate(Math.PI*2/5);ctx.beginPath();ctx.moveTo(0,0);ctx.bezierCurveTo(-.72,-.62,-.52,-1.30,0,-1.02);ctx.bezierCurveTo(.47,-1.29,.67,-.59,0,0);ctx.fill()}ctx.fillStyle='#d5ae7e';ctx.beginPath();ctx.arc(0,0,.17,0,Math.PI*2);ctx.fill()}
-  ctx.restore();
+
+function settle(p) {
+  p.y=p.floor;
+  resting.push(p);
+  drawPiece(groundCtx,p,true);
 }
-function tick(now){
-  frame=0;const dt=Math.min(.5,(now-(lastTime||now))/1000);lastTime=now;clock+=dt;
-  for(let elapsed=0;elapsed<dt;elapsed+=1/90){
-    const step=Math.min(1/90,dt-elapsed);
-    speed+=((target-bend)*143-speed*7.2)*step;bend+=speed*step;
+
+function renderPieces(dt) {
+  for(let i=active.length-1;i>=0;i--) {
+    const p=active[i]; p.age+=dt;
+    p.vy=Math.min(p.vy+dt*(p.leaf?76:58),p.leaf?162:131);
+    p.vx*=Math.exp(-1.65*dt);
+    p.x+=(p.vx+12+12*Math.sin(p.phase+p.age*2.2))*dt;
+    p.y+=p.vy*dt;
+    p.rotation+=p.spin*dt;
+    if(p.y>=p.floor) {settle(p);active.splice(i,1);}
   }
-  if(Math.abs(speed)+Math.abs(bend)+Math.abs(target)>.00012 || Math.floor(clock*12)!==Math.floor((clock-dt)*12))paintLandscape();
+  if(resting.length>1100) {
+    resting.splice(0,resting.length-950);
+    groundCtx.clearRect(0,0,width,height);
+    for(const p of resting) drawPiece(groundCtx,p,true);
+  }
   ctx.clearRect(0,0,width,height);
-  for(const p of resting)drawPiece(p,true);
-  let changed=false;
-  for(let i=active.length-1;i>=0;i--){
-    const p=active[i];p.age+=dt;p.vx*=Math.exp(-1.2*dt);p.vy=Math.min(p.vy+dt*(p.leaf?.066:.044),p.leaf?.184:.143);
-    p.x+=(p.vx+.007+.016*Math.sin(p.phase+p.age*(p.leaf?3.2:2.4)))*dt;p.y+=p.vy*dt;p.rot+=p.spin*dt;
-    if(p.y>=p.floor){p.y=p.floor;resting.push(p);active.splice(i,1);if(resting.length>360)resting.shift();p.leaf?leaves++:blossoms++;changed=true;drawPiece(p,true)}else drawPiece(p,false);
-  }
-  if(changed){$('leaves').textContent=leaves;$('blossoms').textContent=blossoms;if(!active.length)$('announcement').textContent=blossoms+' blossoms and '+leaves+' leaves on the ground.'}
-  if(!document.hidden&&(!reduced.matches||active.length||Math.abs(speed)+Math.abs(target-bend)>.0001))frame=requestAnimationFrame(tick);
+  ctx.drawImage(ground,0,0,width,height);
+  for(const p of active) drawPiece(ctx,p,false);
 }
-function wake(){if(ready&&!frame&&!document.hidden){lastTime=0;frame=requestAnimationFrame(tick)}}
-function shake(intensity=1,anchor=null){speed=clamp(speed+(Math.random()>.5?1:-1)*.38*intensity,-.65,.65);release(Math.round(18*intensity),anchor);rustle(intensity);wake()}
-scene.addEventListener('pointerdown',e=>{if(!ready||e.target.closest('button')||pointer!==null||e.button!==0)return;pointer=e.pointerId;prevX=e.clientX;travel=drag=0;scene.setPointerCapture(pointer)});
-scene.addEventListener('pointermove',e=>{if(pointer!==e.pointerId)return;const dx=e.clientX-prevX;prevX=e.clientX;drag+=dx;travel+=Math.abs(dx);target=clamp(target+dx/ww*.48,-.049,.049);
-  if(travel>12&&performance.now()-lastEmission>135){release(clamp(Math.round(travel*.21),3,15),(e.clientX-ox)/ww);rustle(.45);lastEmission=performance.now();travel=0}wake()});
-function end(e){if(pointer!==e.pointerId)return;pointer=null;target=0;if(e.type==='pointerup'&&Math.abs(drag)<5&&travel<8&&performance.now()-lastEmission>250)shake(.42,(e.clientX-ox)/ww);wake()}
-for(const name of ['pointerup','pointercancel','lostpointercapture'])scene.addEventListener(name,end);
-$('shake').onclick=()=>shake();$('notes').onclick=()=>$('journal').showModal();
-$('journal').onclick=e=>{if(e.target===$('journal')&&!e.target.matches(':hover'))$('journal').close()};
+
+function tick(now) {
+  frame=0;
+  const dt=Math.min(.075,(now-(lastTime||now))/1000);
+  lastTime=now; clock+=dt;
+  for(let elapsed=0;elapsed<dt;elapsed+=1/100) {
+    const step=Math.min(.01,dt-elapsed);
+    speed+=((target-bend)*102-speed*8.4)*step;
+    bend+=speed*step;
+    lagSpeed+=((bend-lag)*63-lagSpeed*7.3)*step;
+    lag+=lagSpeed*step;
+  }
+  for(let i=brushes.length-1;i>=0;i--) {
+    const b=brushes[i];
+    if(b.held) b.strength=Math.min(1,b.strength+dt*8);
+    else b.strength*=Math.exp(-5*dt);
+    if(b.strength<.009) brushes.splice(i,1);
+  }
+  if(!reduced.matches && clock>=nextFall) {
+    if(tree.remaining && Math.random()<.8) shedAcrossTree(1);
+    else dropLeaf();
+    nextFall=clock+4+Math.random()*7;
+  }
+  const moving=Math.abs(speed)+Math.abs(target-bend)+Math.abs(lagSpeed)+Math.abs(lag-bend)>.00009;
+  const interval=moving || brushes.length || surface.settling ? 16 : 32;
+  if(now-lastPaint>=interval || tree.dirty || reduced.matches) {
+    if(tree.dirty && shadowDensity!==Math.round(10*tree.petalCount/(5*tree.flowers.length))) drawShadow();
+    const gain=reduced.matches ? .3 : 1;
+    tree.draw(bend*gain,lag*gain,clock,!reduced.matches);
+    surface.paint(clock,brushes,!reduced.matches);
+    lastPaint=now;
+  }
+  if(active.length) renderPieces(dt);
+  if(!document.hidden && (!reduced.matches || moving || active.length || surface.settling ||
+    brushes.some(b=>!b.held || b.strength<1))) frame=requestAnimationFrame(tick);
+}
+
+function wake() {
+  if(photo && !frame && !document.hidden) {
+    lastTime=0; frame=requestAnimationFrame(tick);
+  }
+}
+function shake(power=1) {
+  const direction=Math.random()>.5?1:-1;
+  speed=clamp(speed+direction*.4*power,-.8,.8);
+  shedAcrossTree(Math.ceil((reduced.matches?3:8)*power));
+  rustle(power); wake();
+}
+
+function region(x,y,touch=false) {
+  const local=tree.unproject(x,y);
+  const flower=tree.pick(local.x,local.y,Math.min(19,(touch?5:2)/tree.scale));
+  if(flower) return {area:'flower',flower};
+  if(tree.woodAt(local.x,local.y)) return {area:'tree'};
+  if(surface.inHedge(x,y)) return {area:'hedge'};
+  if((y-oy)/wh >= grassLine((x-ox)/ww)) return {area:'grass'};
+  return {area:'background'};
+}
+
+function liftBrush() {for(const b of brushes) b.held=false;}
+function brush(x,y) {
+  const previous=brushes.at(-1),radius=clamp(height*.081,37,84);
+  if(previous?.held && Math.hypot(x-previous.x,y-previous.y)<radius*.23) {
+    if(Math.abs(x-previous.x)>1) previous.direction=Math.sign(x-previous.x);
+    previous.x=x; previous.y=y;
+  } else {
+    liftBrush();
+    brushes.push({x,y,radius,held:true,strength:.4,direction:previous?Math.sign(x-previous.x):0});
+    if(brushes.length>7) brushes.shift();
+  }
+  wake();
+}
+
+scene.addEventListener('pointerdown',e=>{
+  if(!photo || gesture || e.button!==0) return;
+  const hit=region(e.clientX,e.clientY,e.pointerType==='touch');
+  if(hit.area==='background') return;
+  gesture={...hit,id:e.pointerId,start:e.clientX,startY:e.clientY,prev:e.clientX,
+    travel:0,pending:0,last:e.timeStamp};
+  scene.setPointerCapture(e.pointerId);
+  if(hit.area==='tree' || hit.area==='flower') liftBrush();
+  else brush(e.clientX,e.clientY);
+});
+scene.addEventListener('pointermove',e=>{
+  if(!photo || (gesture && e.pointerId!==gesture.id)) return;
+  const x=e.clientX,y=e.clientY;
+  if(gesture && (gesture.area==='tree' || gesture.area==='flower')) {
+    const dx=x-gesture.prev;
+    gesture.prev=x;gesture.travel+=Math.abs(dx);
+    if(gesture.travel>=5) {
+      scene.setAttribute('data-dragging','');
+      target=clamp((x-gesture.start)/(tree.scale*TREE_W)*.9,-.056,.056);
+      gesture.pending+=Math.abs(dx);
+      if(gesture.pending>12 && e.timeStamp-gesture.last>115) {
+        shedAcrossTree(clamp(Math.round(gesture.pending*.13),2,12));
+        rustle(.40);
+        gesture.pending=0; gesture.last=e.timeStamp;
+      }
+    }
+    wake();return;
+  }
+  const hit=region(x,y);
+  scene.dataset.region=hit.area;
+  if(hit.area==='hedge' || hit.area==='grass') brush(x,y);
+  else {liftBrush();wake();}
+});
+function finish(e) {
+  if(!gesture || gesture.id!==e.pointerId) return;
+  if(e.type==='pointerup' && gesture.travel<5 && Math.hypot(e.clientX-gesture.start,e.clientY-gesture.startY)<8) {
+    if(gesture.flower) tapFlower(gesture.flower,e.clientX,e.clientY);
+    else if(gesture.area==='tree') {speed+=.09;rustle(.20);}
+  }
+  gesture=null;target=0;scene.removeAttribute('data-dragging');liftBrush();wake();
+}
+for(const event of ['pointerup','pointercancel','lostpointercapture']) scene.addEventListener(event,finish);
+scene.addEventListener('pointerleave',()=>{if(!gesture){liftBrush();wake();}});
+scene.addEventListener('keydown',e=>{
+  if(photo && (e.code==='Space' || e.key==='Enter')) {e.preventDefault();if(!e.repeat) shake();}
+});
 let audio=null,master,air,sound=false;
 function noise(){const b=audio.createBuffer(1,audio.sampleRate*2,audio.sampleRate),buffer=b.getChannelData(0);let v=0;for(let i=0;i<buffer.length;i++){v=(v+.13*(Math.random()*2-1))/1.04;buffer[i]=v}const s=audio.createBufferSource();s.buffer=b;s.loop=true;return s}
 function rustle(power){if(!sound||!audio)return;const g=audio.createGain(),f=audio.createBiquadFilter(),n=noise();f.type='highpass';f.frequency.value=1400;const t=audio.currentTime;g.gain.setValueAtTime(.001,t);g.gain.exponentialRampToValueAtTime(.22*power,t+.07);g.gain.exponentialRampToValueAtTime(.001,t+.57);n.connect(f).connect(g).connect(master);n.start();n.stop(t+.59);n.onended=()=>{n.disconnect();f.disconnect();g.disconnect()}}
 $('sound').onclick=async()=>{if(!audio){const Engine=window.AudioContext||window.webkitAudioContext;if(!Engine)return;audio=new Engine();master=audio.createGain();master.gain.value=0;master.connect(audio.destination);air=noise();const f=audio.createBiquadFilter();f.frequency.value=950;const g=audio.createGain();g.gain.value=.14;air.connect(f).connect(g).connect(master);air.start()}
-  await audio.resume();sound=!sound;master.gain.setTargetAtTime(sound?1:0,audio.currentTime,.12);$('sound').setAttribute('aria-pressed',sound);$('sound').querySelector('span').textContent='Sound '+(sound?'on':'off');$('sound').querySelector('use').setAttribute('href',sound?'#soundon':'#speaker')};
+  await audio.resume();sound=!sound;master.gain.setTargetAtTime(sound?1:0,audio.currentTime,.12);$('sound').setAttribute('aria-pressed',sound);$('sound').title=sound?'Turn sound off':'Turn sound on'};
 if(!document.fullscreenEnabled)$('full').hidden=true;
 $('full').onclick=async()=>{try{if(!document.fullscreenElement)await document.documentElement.requestFullscreen();else await document.exitFullscreen()}catch{$('announcement').textContent='Full screen is unavailable in this view.'}};
-document.addEventListener('fullscreenchange',()=>$('full').setAttribute('aria-label',document.fullscreenElement?'Exit full screen':'Enter full screen'));
-document.addEventListener('visibilitychange',()=>{if(document.hidden){cancelAnimationFrame(frame);frame=0;if(audio)audio.suspend()}else{if(sound&&audio)audio.resume();wake()}});
-reduced.addEventListener('change',wake);new ResizeObserver(()=>{resize();wake()}).observe(scene);
-photo.onload=()=>{try{prepareLandscape()}catch{gl=null;land.style.opacity='0'}ready=true;resize();wake()};photo.src='meadow.webp';
+document.addEventListener('fullscreenchange',()=>{const label=document.fullscreenElement?'Exit full screen':'Enter full screen';$('full').setAttribute('aria-label',label);$('full').title=label;});
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden) {cancelAnimationFrame(frame);frame=0;if(audio) audio.suspend();}
+  else {if(sound && audio) audio.resume();wake();}
+});
+reduced.addEventListener('change',wake);
+new ResizeObserver(resize).observe(scene);
+Promise.all([loadImage('scenery/clearing.webp'),surface.ready,tree.ready]).then(([image])=>{
+  photo=image;
+  resize();
+});
